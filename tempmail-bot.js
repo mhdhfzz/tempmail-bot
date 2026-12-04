@@ -10,15 +10,31 @@ const MAX_INBOX_HISTORY = 24;
 const INBOX_PAGE_SIZE = 6;
 const INBOX_TTL_SECONDS = 30 * 24 * 60 * 60;
 const PENDING_TTL_SECONDS = 300;
+let cachedWorkerUrl = null;
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // Track and store workerUrl in KV for Telegram WebApp buttons
-    if (url.origin && !url.origin.includes('localhost') && !url.origin.includes('127.0.0.1')) {
+    // Track and store workerUrl in KV only if not configured and changed
+    if (
+      !env.WORKER_URL &&
+      url.origin &&
+      !url.origin.includes('localhost') &&
+      !url.origin.includes('127.0.0.1') &&
+      cachedWorkerUrl !== url.origin
+    ) {
+      cachedWorkerUrl = url.origin;
       if (ctx && typeof ctx.waitUntil === 'function') {
-        ctx.waitUntil(env.TEMPMAIL_KV.put('config:workerUrl', url.origin));
+        ctx.waitUntil(
+          env.TEMPMAIL_KV.get('config:workerUrl')
+            .then((existing) => {
+              if (existing !== url.origin) {
+                return env.TEMPMAIL_KV.put('config:workerUrl', url.origin);
+              }
+            })
+            .catch(() => {})
+        );
       }
     }
 
