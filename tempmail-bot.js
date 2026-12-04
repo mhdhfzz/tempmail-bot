@@ -2325,6 +2325,7 @@ function sanitizeAlias(raw) {
 }
 
 async function getUserAddresses(env, chatId) {
+  if (!chatId) return [];
   const listRaw = await env.TEMPMAIL_KV.get(`userlist:${chatId}`);
   let list = [];
   try {
@@ -2340,6 +2341,7 @@ async function getUserAddresses(env, chatId) {
       if (!raw) return null;
       try {
         const data = JSON.parse(raw);
+        if (String(data.chatId) !== String(chatId)) return null;
         const ttl = data.ttlSeconds || ADDRESS_TTL_SECONDS;
         return { address, createdAt: data.createdAt, ttlSeconds: ttl, expiresAt: data.createdAt + ttl * 1000 };
       } catch {
@@ -2408,7 +2410,7 @@ async function extendAddress(env, chatId, address) {
   } catch {
     return false;
   }
-  if (data.chatId !== chatId) return false;
+  if (String(data.chatId) !== String(chatId)) return false;
 
   const ttl = data.ttlSeconds || ADDRESS_TTL_SECONDS;
   data.createdAt = Date.now();
@@ -2425,7 +2427,7 @@ async function deleteAddress(env, chatId, address) {
   } catch {
     data = null;
   }
-  if (!data || data.chatId !== chatId) return false;
+  if (!data || String(data.chatId) !== String(chatId)) return false;
 
   await env.TEMPMAIL_KV.delete(`addr:${address}`);
   await getUserAddresses(env, chatId);
@@ -2455,6 +2457,7 @@ async function pushInboxEntry(env, chatId, entry) {
 }
 
 async function getInbox(env, chatId) {
+  if (!chatId) return [];
   const raw = await env.TEMPMAIL_KV.get(`inbox:${chatId}`);
   if (!raw) return [];
   try {
@@ -3364,6 +3367,7 @@ function jsonResponse(data, status = 200) {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
       ...CORS_HEADERS,
     },
   });
@@ -3776,6 +3780,10 @@ async function handleApiRequest(request, env, ctx, url) {
 
     // GET /api/addresses
     if (path === '/addresses' && request.method === 'GET') {
+      if (auth.isGuest || !chatId) {
+        const domains = await getDomainList(env);
+        return jsonResponse({ ok: true, addresses: [], domains });
+      }
       const [addresses, domains] = await Promise.all([
         getUserAddresses(env, chatId),
         getDomainList(env),
@@ -3880,6 +3888,9 @@ async function handleApiRequest(request, env, ctx, url) {
 
     // GET /api/inbox
     if (path === '/inbox' && request.method === 'GET') {
+      if (auth.isGuest || !chatId) {
+        return jsonResponse({ ok: true, inbox: [] });
+      }
       const allInbox = await getInbox(env, chatId);
       const addressFilter = url.searchParams.get('address');
       const filtered = addressFilter ? allInbox.filter((item) => item.address === addressFilter) : allInbox;
