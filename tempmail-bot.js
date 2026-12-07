@@ -40,9 +40,12 @@ export default {
 
     // Handle CORS Preflight
     if (request.method === 'OPTIONS') {
+      const isPublicV1 = url.pathname === '/api/v1' || url.pathname.startsWith('/api/v1/');
       return new Response(null, {
         status: 204,
-        headers: CORS_HEADERS,
+        headers: isPublicV1
+          ? CORS_HEADERS
+          : { ...CORS_HEADERS, 'Access-Control-Allow-Origin': url.origin },
       });
     }
 
@@ -3280,7 +3283,7 @@ function linkifyTelegramHtml(text = '') {
 
 // --- Telegram WebApp initData Cryptographic Validator ---
 
-async function verifyTelegramWebAppData(initDataString, botToken, maxAgeSeconds = 86400 * 30) {
+async function verifyTelegramWebAppData(initDataString, botToken, maxAgeSeconds = 7200) {
   if (!initDataString || !botToken) return { valid: false, user: null, error: 'Token atau initData kosong' };
 
   try {
@@ -3360,25 +3363,47 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type, X-Telegram-Init-Data, Authorization',
 };
 
-function jsonResponse(data, status = 200) {
+const RATE_LIMIT_BUCKETS = new Map();
+
+function getClientIp(request) {
+  return request.headers.get('CF-Connecting-IP') || request.headers.get('X-Real-IP') || 'unknown';
+}
+
+function checkRateLimit(key, limit, windowMs = 60000) {
+  const now = Date.now();
+  if (RATE_LIMIT_BUCKETS.size > 500) {
+    for (const [k, v] of RATE_LIMIT_BUCKETS) {
+      if (v.resetAt <= now) RATE_LIMIT_BUCKETS.delete(k);
+    }
+  }
+  const entry = RATE_LIMIT_BUCKETS.get(key);
+  if (!entry || entry.resetAt <= now) {
+    RATE_LIMIT_BUCKETS.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, remaining: limit - 1 };
+  }
+  if (entry.count >= limit) {
+    return { allowed: false, remaining: 0, retryAfter: Math.ceil((entry.resetAt - now) / 1000) };
+  }
+  entry.count += 1;
+  return { allowed: true, remaining: limit - entry.count };
+}
+
+function jsonResponse(data, status = 200, originOverride = null) {
   // Unescape \u003C/\u003E agar karakter < > tampil normal di raw viewer (tetap JSON valid)
   const body = JSON.stringify(data).replace(/\\u003C/g, '<').replace(/\\u003E/g, '>');
-  return new Response(body, {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      ...CORS_HEADERS,
-    },
-  });
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...CORS_HEADERS,
+  };
+  if (originOverride) {
+    headers['Access-Control-Allow-Origin'] = originOverride;
+  }
+  return new Response(body, { status, headers });
 }
 
 async function authenticateApiRequest(request, env) {
-  let initData = request.headers.get('X-Telegram-Init-Data');
-  if (!initData) {
-    const url = new URL(request.url);
-    initData = url.searchParams.get('initData') || url.searchParams.get('tgWebAppData');
-  }
+  const initData = request.headers.get('X-Telegram-Init-Data');
 
   // Support local development / debug bypass if DEV_AUTH_BYPASS is set
   if (!initData && env.DEV_AUTH_BYPASS) {
@@ -3404,7 +3429,7 @@ async function authenticateApiRequest(request, env) {
   }
 
   const cleanToken = (env.TELEGRAM_BOT_TOKEN || '').trim();
-  const verified = await verifyTelegramWebAppData(initData, cleanToken, 86400 * 30);
+  const verified = await verifyTelegramWebAppData(initData, cleanToken, 7200);
   if (!verified.valid || !verified.user) {
     console.warn('[MiniApp Auth Failed]', { error: verified.error, initDataLen: initData.length });
     return {
@@ -3491,6 +3516,11 @@ async function handlePublicApiRequest(request, env, url) {
     return jsonResponse({ ok: false, error: auth.error }, auth.status);
   }
   const chatId = auth.chatId;
+
+  const pubRl = checkRateLimit(`pub:${chatId}:${getClientIp(request)}`, 60, 60000);
+  if (!pubRl.allowed) {
+    return jsonResponse({ ok: false, error: 'Rate limit tercapai. Coba lagi sebentar.' }, 429);
+  }
 
   try {
     // GET /api/v1/addresses
@@ -3620,13 +3650,14 @@ async function handleApiKeyCommand(env, chatId, arg) {
     const list = listRaw ? JSON.parse(listRaw) : [];
     list.push({ hash: hashApiKey(key), name, createdAt: record.createdAt });
     await env.TEMPMAIL_KV.put(`apikeylist:${chatId}`, JSON.stringify(list));
+    const baseUrl = ((await getWorkerUrl(env)) || 'https://worker-anda.workers.dev').replace(/\/+$/, '');
     await sendHtmlMessage(env, chatId,
       `🔑 <b>API Key Berhasil Dibuat!</b>\n\n` +
       `<b>Nama:</b> ${escapeHtml(name)}\n` +
       `<b>Key:</b> <code>${key}</code>\n\n` +
       `⚠️ <b>Simpan sekarang!</b> Key ini hanya ditampilkan sekali.\n\n` +
       `<b>Contoh penggunaan:</b>\n` +
-      `<code>curl -H "Authorization: Bearer ${key}" https://worker-anda.workers.dev/api/v1/addresses</code>\n\n` +
+      `<code>curl -H "Authorization: Bearer ${key}" ${escapeHtml(baseUrl)}/api/v1/addresses</code>\n\n` +
       `Kirim <code>/apikey docs</code> untuk panduan lengkap endpoint.`);
     return;
   }
@@ -3658,6 +3689,7 @@ async function handleApiKeyCommand(env, chatId, arg) {
   }
 
   // Help / docs
+  const baseUrl = ((await getWorkerUrl(env)) || 'https://worker.dev').replace(/\/+$/, '');
   const help = `📚 <b>API Publik VexTempMail</b>\n\n` +
     `<b>Perintah:</b>\n` +
     `<code>/apikey create [nama]</code> — Buat key baru\n` +
@@ -3674,7 +3706,7 @@ async function handleApiKeyCommand(env, chatId, arg) {
     `<code>DELETE /api/v1/inbox?id=...</code> — Hapus email\n` +
     `<code>GET  /api/v1/domains</code> — Daftar domain\n\n` +
     `<b>Contoh:</b>\n` +
-    `<code>curl -H "Authorization: Bearer vexk_..." https://worker.dev/api/v1/inbox</code>`;
+    `<code>curl -H "Authorization: Bearer vexk_..." ${escapeHtml(baseUrl)}/api/v1/inbox</code>`;
   await sendHtmlMessage(env, chatId, help);
 }
 
@@ -3701,18 +3733,37 @@ async function handleApiRequest(request, env, ctx, url) {
     }
   }
 
-  // 2. Autentikasi semua endpoint /api lainnya
+  // 2. Tolak request cross-origin / cross-site ke Mini App API
+  const reqOrigin = request.headers.get('Origin');
+  const secFetchSite = request.headers.get('Sec-Fetch-Site');
+  if ((reqOrigin && reqOrigin !== url.origin) || secFetchSite === 'cross-site') {
+    return jsonResponse({ ok: false, error: 'Akses lintas origin tidak diizinkan.' }, 403, url.origin);
+  }
+
+  // 3. Autentikasi semua endpoint /api lainnya
   const auth = await authenticateApiRequest(request, env);
   if (!auth.ok) {
-    return jsonResponse({ ok: false, error: auth.error }, auth.status || 401);
+    return jsonResponse({ ok: false, error: auth.error }, auth.status || 401, url.origin);
   }
 
   // Tindakan mutasi (membuat/menghapus) wajib akun Telegram resmi, tolak jika tamu
   if (auth.isGuest && request.method !== 'GET') {
-    return jsonResponse({ ok: false, error: 'Silakan buka Mini App melalui bot Telegram @VexTempMail_bot untuk melakukan tindakan ini.' }, 401);
+    return jsonResponse({ ok: false, error: 'Silakan buka Mini App melalui bot Telegram @VexTempMail_bot untuk melakukan tindakan ini.' }, 401, url.origin);
   }
 
   const chatId = auth.chatId;
+  const clientIp = getClientIp(request);
+  const rlKey = `api:${chatId || 'guest'}:${clientIp}`;
+  const generalRl = checkRateLimit(rlKey, 45, 60000);
+  if (!generalRl.allowed) {
+    return jsonResponse({ ok: false, error: 'Terlalu banyak permintaan. Tunggu sebentar sebelum mencoba lagi.' }, 429, url.origin);
+  }
+  if (request.method === 'POST' && (path === '/addresses' || path === '/addresses/extend')) {
+    const createRl = checkRateLimit(`create:${chatId}:${clientIp}`, 8, 60000);
+    if (!createRl.allowed) {
+      return jsonResponse({ ok: false, error: 'Terlalu cepat membuat/memperpanjang alamat. Coba lagi dalam 1 menit.' }, 429, url.origin);
+    }
+  }
 
   // Track user jika baru pertama kali membuka miniapp
   if (chatId && auth.user) {
@@ -5342,7 +5393,7 @@ function renderMiniAppHtml(env) {
     <!-- View: Alamat Saya -->
     <div id="view-addresses" class="view">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
-        <h2 style="font-size: 16px; font-weight: 700;">Alamat Saya</h2>
+        <h2 style="font-size: 16px; font-weight: 700;">Alamat Saya <span id="addresses-counter" style="font-size: 13px; font-weight: 500; color: var(--text-muted);"></span></h2>
         <button class="btn btn-primary btn-sm" id="btn-open-create">+ Buat Alamat</button>
       </div>
 
@@ -5535,6 +5586,7 @@ function renderMiniAppHtml(env) {
       domains: [],
       inbox: [],
       stats: null,
+      maxAddresses: ${MAX_ADDRESSES_PER_USER},
       currentView: 'inbox',
       currentEmail: null,
       createMode: 'auto',
@@ -5648,6 +5700,9 @@ function renderMiniAppHtml(env) {
         state.domains = data.domains || [];
         state.inbox = data.inbox || [];
         state.stats = data.stats;
+        if (data.config && data.config.maxAddresses) {
+          state.maxAddresses = data.config.maxAddresses;
+        }
 
         // UI Updates
         if (state.isGuest) {
@@ -5732,9 +5787,23 @@ function renderMiniAppHtml(env) {
     function renderAddresses() {
       const container = document.getElementById('address-list');
       const badge = document.getElementById('badge-addresses');
+      const counterEl = document.getElementById('addresses-counter');
+      const createBtn = document.getElementById('btn-open-create');
+      const maxAddr = state.maxAddresses || ${MAX_ADDRESSES_PER_USER};
+      const atLimit = !state.isGuest && state.addresses.length >= maxAddr;
 
       badge.textContent = state.addresses.length;
       badge.style.display = state.addresses.length > 0 ? 'inline-block' : 'none';
+
+      if (counterEl) {
+        counterEl.textContent = state.isGuest ? '' : \`(\${state.addresses.length}/\${maxAddr})\`;
+      }
+      if (createBtn) {
+        createBtn.disabled = atLimit;
+        createBtn.title = atLimit ? \`Maksimal \${maxAddr} alamat aktif tercapai\` : '';
+        createBtn.style.opacity = atLimit ? '0.5' : '';
+        createBtn.style.cursor = atLimit ? 'not-allowed' : '';
+      }
 
       if (state.isGuest) {
         container.innerHTML = \`
@@ -5832,6 +5901,12 @@ function renderMiniAppHtml(env) {
 
     // --- Modal Create Address ---
     function openCreateModal() {
+      const maxAddr = state.maxAddresses || ${MAX_ADDRESSES_PER_USER};
+      if (!state.isGuest && state.addresses.length >= maxAddr) {
+        haptic('warning');
+        showToast(\`Maksimal \${maxAddr} alamat aktif tercapai. Hapus salah satu dulu.\`, '⚠️');
+        return;
+      }
       haptic('light');
       document.getElementById('modal-create').classList.add('active');
     }
