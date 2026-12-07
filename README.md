@@ -2,7 +2,7 @@
 
 Bot Telegram untuk membuat alamat email sementara (*temp mail*), di mana seluruh email yang masuk langsung diteruskan ke chat Telegram secara *real-time* — lengkap dengan ekstraksi otomatis kode OTP / verifikasi, fitur 1-tap copy, tautan konfirmasi, pembersihan total tag HTML, dan penerusan lampiran file.
 
-Berjalan di atas **Cloudflare Workers** (serverless) dan **Cloudflare KV**. Sangat cepat, hemat sumber daya, dan gratis untuk penggunaan pribadi maupun tim kecil tanpa perlu mengelola server.
+Berjalan di atas **Cloudflare Workers** (serverless) dan **Cloudflare D1** (SQLite, mendukung fallback ke **Cloudflare KV**). Sangat cepat, hemat sumber daya, dan gratis untuk penggunaan pribadi maupun tim kecil tanpa perlu mengelola server.
 
 [![Demo Bot Telegram](https://img.shields.io/badge/Demo%20Bot-@VexTempMail__bot-0088cc?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/VexTempMail_bot)
 
@@ -70,15 +70,17 @@ Metode tercepat tanpa perlu install software apapun di komputer:
 
 ### Opsi C: Menggunakan Wrangler CLI (Developer)
 
-1. Buat KV Namespace di terminal:
+1. Buat Database D1 di terminal dan jalankan schema:
    ```bash
-   npx wrangler kv:namespace create TEMPMAIL_KV
+   npx wrangler d1 create tempmail-db
+   npx wrangler d1 execute tempmail-db --remote --file=schema.sql
    ```
-2. Salin nilai `id` KV yang dihasilkan ke dalam file `wrangler.toml`, serta sesuaikan domain:
+2. Salin nilai `database_id` D1 yang dihasilkan ke dalam file `wrangler.toml`, serta sesuaikan domain:
    ```toml
-   [[kv_namespaces]]
-   binding = "TEMPMAIL_KV"
-   id = "PASTE_ID_KV_DISINI"
+   [[d1_databases]]
+   binding = "TEMPMAIL_DB"
+   database_name = "tempmail-db"
+   database_id = "PASTE_DATABASE_ID_DISINI"
 
    [vars]
    TEMPMAIL_DOMAIN = "domainkamu.com"
@@ -100,16 +102,18 @@ Metode tercepat tanpa perlu install software apapun di komputer:
 
 Buka [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → klik Worker bot Anda (`tempmail-bot`).
 
-### 1. Hubungkan Database Penyimpanan (KV)
-1. Masuk ke tab **Settings** → **Variables and Secrets** (atau **Bindings**).
-2. Periksa bagian **KV Namespace Bindings**:
-   - Jika sudah ada binding bernama `TEMPMAIL_KV`, lanjutkan ke langkah berikutnya.
-   - Jika belum ada:
-     1. Di menu sidebar kiri dashboard, klik **Workers & Pages** → **KV** → **Create a namespace**, beri nama `tempmail-kv`.
-     2. Kembali ke Worker Anda → **Settings** → **Variables and Secrets** → **Add binding**.
-     3. Variable name: `TEMPMAIL_KV` *(wajib sama persis)*.
-     4. KV namespace: pilih `tempmail-kv` yang baru dibuat.
-     5. Klik **Save and Deploy**.
+### 1. Hubungkan Database Penyimpanan (D1 — Disarankan, atau KV)
+Worker mendukung **Cloudflare D1** (limit gratis **100.000 writes/hari** & **5.000.000 reads/hari**) sebagai penyimpanan utama, serta tetap mendukung **Cloudflare KV** sebagai fallback.
+
+**Menggunakan Cloudflare D1 (Disarankan):**
+1. Di menu sidebar kiri [Cloudflare Dashboard](https://dash.cloudflare.com/), buka **Storage & Databases** → **D1 SQL Database** → **Create**, beri nama `tempmail-db`.
+2. *(Opsional)* Buka tab **Console** pada database `tempmail-db` dan jalankan isi file [`schema.sql`](schema.sql) — atau biarkan Worker membuatnya otomatis pada request pertama.
+3. Kembali ke Worker Anda → **Settings** → **Bindings** (atau **Variables and Secrets**) → **Add** → **D1 Database**:
+   - **Variable name:** `TEMPMAIL_DB` *(wajib sama persis)*.
+   - **D1 database:** pilih `tempmail-db`.
+4. Klik **Save and Deploy**.
+
+*(Alternatif KV: jika tidak memakai D1, buat KV Namespace lalu tambahkan binding `TEMPMAIL_KV`. Namun perlu diperhatikan bahwa KV Free Plan hanya memiliki batas 1.000 write/hari.)*
 
 ### 2. Masukkan Variabel & Secret
 Masih di tab **Settings** → **Variables and Secrets**, klik **Add** pada **Environment Variables**:

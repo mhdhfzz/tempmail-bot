@@ -11,6 +11,121 @@ const INBOX_PAGE_SIZE = 6;
 const INBOX_TTL_SECONDS = 30 * 24 * 60 * 60;
 const PENDING_TTL_SECONDS = 300;
 let cachedWorkerUrl = null;
+let d1SchemaReady = false;
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToArrayBuffer(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+async function ensureD1Schema(db) {
+  if (d1SchemaReady) return;
+  await db.prepare(
+    'CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, is_binary INTEGER NOT NULL DEFAULT 0, expires_at INTEGER)'
+  ).run();
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_store(expires_at)').run();
+  d1SchemaReady = true;
+}
+
+function createD1Store(db) {
+  return {
+    async get(key, opts) {
+      await ensureD1Schema(db);
+      const row = await db
+        .prepare('SELECT value, is_binary, expires_at FROM kv_store WHERE key = ?')
+        .bind(key)
+        .first();
+      if (!row) return null;
+      if (row.expires_at !== null && row.expires_at !== undefined && row.expires_at <= Date.now()) {
+        await db.prepare('DELETE FROM kv_store WHERE key = ?').bind(key).run().catch(() => {});
+        return null;
+      }
+      if (opts && opts.type === 'arrayBuffer') {
+        return row.is_binary ? base64ToArrayBuffer(row.value) : new TextEncoder().encode(row.value).buffer;
+      }
+      return row.value;
+    },
+
+    async put(key, value, opts) {
+      await ensureD1Schema(db);
+      let strVal;
+      let isBinary = 0;
+      if (value instanceof ArrayBuffer) {
+        strVal = bytesToBase64(new Uint8Array(value));
+        isBinary = 1;
+      } else if (ArrayBuffer.isView(value)) {
+        strVal = bytesToBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        isBinary = 1;
+      } else {
+        strVal = String(value);
+      }
+      const expiresAt = opts && opts.expirationTtl ? Date.now() + opts.expirationTtl * 1000 : null;
+      await db
+        .prepare(
+          'INSERT INTO kv_store (key, value, is_binary, expires_at) VALUES (?, ?, ?, ?) ' +
+          'ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_binary = excluded.is_binary, expires_at = excluded.expires_at'
+        )
+        .bind(key, strVal, isBinary, expiresAt)
+        .run();
+    },
+
+    async delete(key) {
+      await ensureD1Schema(db);
+      await db.prepare('DELETE FROM kv_store WHERE key = ?').bind(key).run();
+    },
+
+    async list({ prefix = '', cursor = null, limit = 1000 } = {}) {
+      await ensureD1Schema(db);
+      const now = Date.now();
+      const offset = cursor ? parseInt(cursor, 10) || 0 : 0;
+      const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 1000, 1), 1000);
+      let res;
+      if (prefix) {
+        const endPrefix = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+        res = await db
+          .prepare(
+            'SELECT key FROM kv_store WHERE key >= ? AND key < ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT ? OFFSET ?'
+          )
+          .bind(prefix, endPrefix, now, safeLimit + 1, offset)
+          .all();
+      } else {
+        res = await db
+          .prepare(
+            'SELECT key FROM kv_store WHERE (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT ? OFFSET ?'
+          )
+          .bind(now, safeLimit + 1, offset)
+          .all();
+      }
+      const rows = (res && res.results) || [];
+      const hasMore = rows.length > safeLimit;
+      const keys = (hasMore ? rows.slice(0, safeLimit) : rows).map((r) => ({ name: r.key }));
+      return {
+        keys,
+        list_complete: !hasMore,
+        cursor: hasMore ? String(offset + safeLimit) : undefined,
+      };
+    },
+  };
+}
+
+function getStore(env) {
+  if (env && env.TEMPMAIL_DB) return createD1Store(env.TEMPMAIL_DB);
+  if (env && env.TEMPMAIL_KV) return env.TEMPMAIL_KV;
+  throw new Error('Binding database TEMPMAIL_DB (D1) atau TEMPMAIL_KV belum dikonfigurasi.');
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -27,10 +142,10 @@ export default {
       cachedWorkerUrl = url.origin;
       if (ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(
-          env.TEMPMAIL_KV.get('config:workerUrl')
+          getStore(env).get('config:workerUrl')
             .then((existing) => {
               if (existing !== url.origin) {
-                return env.TEMPMAIL_KV.put('config:workerUrl', url.origin);
+                return getStore(env).put('config:workerUrl', url.origin);
               }
             })
             .catch(() => {})
@@ -95,7 +210,7 @@ export default {
     try {
       const to = (message.to || '').toLowerCase().trim();
 
-      const mappingRaw = await env.TEMPMAIL_KV.get(`addr:${to}`);
+      const mappingRaw = await getStore(env).get(`addr:${to}`);
       if (!mappingRaw) {
         if (typeof message.setReject === 'function') {
           message.setReject('Alamat email ini tidak terdaftar atau sudah kadaluarsa.');
@@ -296,7 +411,7 @@ async function handleTelegramMessage(msg, env) {
 
       let workerUrl = (arg && /^https?:\/\//i.test(arg.trim())) ? arg.trim().replace(/\/+$/, '') : null;
       if (workerUrl) {
-        await env.TEMPMAIL_KV.put('config:workerUrl', workerUrl);
+        await getStore(env).put('config:workerUrl', workerUrl);
       } else {
         workerUrl = await getWorkerUrl(env);
       }
@@ -463,7 +578,7 @@ async function handleTelegramMessage(msg, env) {
         await sendView(env, chatId, viewMenu(firstName, 'Perintah tidak dikenali. Pakai tombol di bawah ya 👇'));
         break;
       }
-      await env.TEMPMAIL_KV.put(`pendingqris:${chatId}`, '1', { expirationTtl: 300 });
+      await getStore(env).put(`pendingqris:${chatId}`, '1', { expirationTtl: 300 });
       await sendPlainMessage(
         env,
         chatId,
@@ -539,7 +654,7 @@ async function handleBroadcastCommand(env, chatId, rawArg) {
   let totalEstimate = await getCounter(env, 'stats:totalUsers');
   if (!totalEstimate) {
     try {
-      const seenList = await env.TEMPMAIL_KV.list({ prefix: 'seen:' });
+      const seenList = await getStore(env).list({ prefix: 'seen:' });
       totalEstimate = seenList.keys.length;
     } catch {
       totalEstimate = 0;
@@ -554,7 +669,7 @@ async function handleBroadcastCommand(env, chatId, rawArg) {
     totalEstimate,
     createdAt: Date.now(),
   };
-  await env.TEMPMAIL_KV.put(`broadcast:draft:${draftId}`, JSON.stringify(draftData), { expirationTtl: 600 });
+  await getStore(env).put(`broadcast:draft:${draftId}`, JSON.stringify(draftData), { expirationTtl: 600 });
 
   const previewHtml =
     `📢 <b>PRATINJAU PENGUMUMAN BROADCAST</b>\n` +
@@ -585,10 +700,10 @@ async function handleBroadcastCommand(env, chatId, rawArg) {
 
 async function handleIncomingPhoto(msg, env, chatId) {
   const pendingKey = `pendingqris:${chatId}`;
-  const isPending = await env.TEMPMAIL_KV.get(pendingKey);
+  const isPending = await getStore(env).get(pendingKey);
   if (!isPending || !isAdmin(env, chatId)) return;
 
-  await env.TEMPMAIL_KV.delete(pendingKey);
+  await getStore(env).delete(pendingKey);
 
   try {
     const largest = msg.photo[msg.photo.length - 1];
@@ -601,7 +716,7 @@ async function handleIncomingPhoto(msg, env, chatId) {
     if (!imageRes.ok) throw new Error('Gagal mengunduh gambar dari Telegram');
     const bytes = await imageRes.arrayBuffer();
 
-    await env.TEMPMAIL_KV.put('assets:qris', bytes);
+    await getStore(env).put('assets:qris', bytes);
     await sendPlainMessage(env, chatId, '✅ Gambar QRIS berhasil diperbarui! Tombol Donasi sekarang pakai gambar ini.');
     await notifyAdmin(env, `🖼️ QRIS diperbarui oleh ${formatUserLink(msg.from, chatId)}`);
   } catch (err) {
@@ -679,7 +794,7 @@ async function handleCallbackQuery(query, env) {
         return;
       }
       await answerCallback(env, query.id);
-      await env.TEMPMAIL_KV.put(`pendingqris:${chatId}`, '1', { expirationTtl: 300 });
+      await getStore(env).put(`pendingqris:${chatId}`, '1', { expirationTtl: 300 });
       await sendPlainMessage(
         env,
         chatId,
@@ -734,7 +849,7 @@ async function handleCallbackQuery(query, env) {
         return;
       }
       const draftId = data.slice(10);
-      await env.TEMPMAIL_KV.delete(`broadcast:draft:${draftId}`);
+      await getStore(env).delete(`broadcast:draft:${draftId}`);
       await answerCallback(env, query.id, '❌ Broadcast dibatalkan.');
       const cancelText =
         `❌ <b>Pengiriman Broadcast Dibatalkan</b>\n\n` +
@@ -758,7 +873,7 @@ async function handleCallbackQuery(query, env) {
         return;
       }
       const draftId = data.slice(8);
-      const rawDraft = await env.TEMPMAIL_KV.get(`broadcast:draft:${draftId}`);
+      const rawDraft = await getStore(env).get(`broadcast:draft:${draftId}`);
       if (!rawDraft) {
         await answerCallback(env, query.id, '⚠️ Draf kedaluwarsa atau tidak ditemukan.', true);
         await edit({
@@ -786,7 +901,7 @@ async function handleCallbackQuery(query, env) {
       const userChatIds = new Set();
       let cursor = undefined;
       do {
-        const listRes = await env.TEMPMAIL_KV.list({ prefix: 'seen:', cursor, limit: 1000 });
+        const listRes = await getStore(env).list({ prefix: 'seen:', cursor, limit: 1000 });
         for (const k of listRes.keys) {
           const uId = k.name.replace(/^seen:/, '');
           if (uId) userChatIds.add(uId);
@@ -830,7 +945,7 @@ async function handleCallbackQuery(query, env) {
             if (res.status === 403 || errJson.error_code === 403 || (errJson.description && errJson.description.includes('blocked'))) {
               blockedCount++;
               // Hapus key seen untuk pengguna yang memblokir bot
-              env.TEMPMAIL_KV.delete(`seen:${targetId}`).catch(() => {});
+              getStore(env).delete(`seen:${targetId}`).catch(() => {});
             } else {
               failedCount++;
             }
@@ -841,7 +956,7 @@ async function handleCallbackQuery(query, env) {
       }
 
       const durationSec = Math.max(1, Math.round((Date.now() - startTime) / 1000));
-      await env.TEMPMAIL_KV.delete(`broadcast:draft:${draftId}`);
+      await getStore(env).delete(`broadcast:draft:${draftId}`);
 
       const reportText =
         `✅ <b>Broadcast Selesai Dikirim!</b>\n` +
@@ -1161,11 +1276,11 @@ async function handleCallbackQuery(query, env) {
 // --- Pending Wizard State ---
 
 async function setPending(env, chatId, data) {
-  await env.TEMPMAIL_KV.put(`pending:${chatId}`, JSON.stringify(data), { expirationTtl: PENDING_TTL_SECONDS });
+  await getStore(env).put(`pending:${chatId}`, JSON.stringify(data), { expirationTtl: PENDING_TTL_SECONDS });
 }
 
 async function getPending(env, chatId) {
-  const raw = await env.TEMPMAIL_KV.get(`pending:${chatId}`);
+  const raw = await getStore(env).get(`pending:${chatId}`);
   if (!raw) return null;
   try {
     return JSON.parse(raw);
@@ -1175,7 +1290,7 @@ async function getPending(env, chatId) {
 }
 
 async function clearPending(env, chatId) {
-  await env.TEMPMAIL_KV.delete(`pending:${chatId}`);
+  await getStore(env).delete(`pending:${chatId}`);
 }
 
 // --- View Builders ---
@@ -2090,7 +2205,7 @@ function viewAdminHelp() {
 async function getWorkerUrl(env) {
   if (env.WORKER_URL) return env.WORKER_URL;
   try {
-    return await env.TEMPMAIL_KV.get('config:workerUrl');
+    return await getStore(env).get('config:workerUrl');
   } catch {
     return null;
   }
@@ -2222,9 +2337,9 @@ async function notifyAdmin(env, html) {
 async function trackUserAndMaybeNotify(env, chatId, from) {
   try {
     const key = `seen:${chatId}`;
-    const exists = await env.TEMPMAIL_KV.get(key);
+    const exists = await getStore(env).get(key);
     if (exists) return;
-    await env.TEMPMAIL_KV.put(key, '1');
+    await getStore(env).put(key, '1');
     await incrementCounter(env, 'stats:totalUsers');
     await notifyAdmin(env, `👤 User baru: ${formatUserLink(from, chatId)}`);
   } catch (err) {
@@ -2234,9 +2349,9 @@ async function trackUserAndMaybeNotify(env, chatId, from) {
 
 async function incrementCounter(env, key) {
   try {
-    const raw = await env.TEMPMAIL_KV.get(key);
+    const raw = await getStore(env).get(key);
     const current = raw ? parseInt(raw, 10) || 0 : 0;
-    await env.TEMPMAIL_KV.put(key, String(current + 1));
+    await getStore(env).put(key, String(current + 1));
   } catch (err) {
     console.error('Gagal update counter', key, err);
   }
@@ -2244,7 +2359,7 @@ async function incrementCounter(env, key) {
 
 async function getCounter(env, key) {
   try {
-    const raw = await env.TEMPMAIL_KV.get(key);
+    const raw = await getStore(env).get(key);
     return raw ? parseInt(raw, 10) || 0 : 0;
   } catch {
     return 0;
@@ -2253,7 +2368,7 @@ async function getCounter(env, key) {
 
 async function getActiveAddressCount(env) {
   try {
-    const list = await env.TEMPMAIL_KV.list({ prefix: 'addr:' });
+    const list = await getStore(env).list({ prefix: 'addr:' });
     return { count: list.keys.length, complete: list.list_complete };
   } catch {
     return { count: null, complete: true };
@@ -2270,7 +2385,7 @@ async function getDomainList(env) {
 
   let extraDomains = [];
   try {
-    const raw = await env.TEMPMAIL_KV.get('config:extraDomains');
+    const raw = await getStore(env).get('config:extraDomains');
     extraDomains = raw ? JSON.parse(raw) : [];
   } catch {
     extraDomains = [];
@@ -2280,7 +2395,7 @@ async function getDomainList(env) {
 }
 
 async function addExtraDomain(env, domain) {
-  const raw = await env.TEMPMAIL_KV.get('config:extraDomains');
+  const raw = await getStore(env).get('config:extraDomains');
   let list = [];
   try {
     list = raw ? JSON.parse(raw) : [];
@@ -2289,12 +2404,12 @@ async function addExtraDomain(env, domain) {
   }
   if (list.includes(domain)) return false;
   list.push(domain);
-  await env.TEMPMAIL_KV.put('config:extraDomains', JSON.stringify(list));
+  await getStore(env).put('config:extraDomains', JSON.stringify(list));
   return true;
 }
 
 async function removeExtraDomain(env, domain) {
-  const raw = await env.TEMPMAIL_KV.get('config:extraDomains');
+  const raw = await getStore(env).get('config:extraDomains');
   let list = [];
   try {
     list = raw ? JSON.parse(raw) : [];
@@ -2304,7 +2419,7 @@ async function removeExtraDomain(env, domain) {
   const idx = list.indexOf(domain);
   if (idx === -1) return false;
   list.splice(idx, 1);
-  await env.TEMPMAIL_KV.put('config:extraDomains', JSON.stringify(list));
+  await getStore(env).put('config:extraDomains', JSON.stringify(list));
   return true;
 }
 
@@ -2329,7 +2444,7 @@ function sanitizeAlias(raw) {
 
 async function getUserAddresses(env, chatId) {
   if (!chatId) return [];
-  const listRaw = await env.TEMPMAIL_KV.get(`userlist:${chatId}`);
+  const listRaw = await getStore(env).get(`userlist:${chatId}`);
   let list = [];
   try {
     list = listRaw ? JSON.parse(listRaw) : [];
@@ -2340,7 +2455,7 @@ async function getUserAddresses(env, chatId) {
 
   const results = await Promise.all(
     list.map(async (address) => {
-      const raw = await env.TEMPMAIL_KV.get(`addr:${address}`);
+      const raw = await getStore(env).get(`addr:${address}`);
       if (!raw) return null;
       try {
         const data = JSON.parse(raw);
@@ -2363,9 +2478,9 @@ async function getUserAddresses(env, chatId) {
 
 async function saveUserAddressList(env, chatId, addresses) {
   if (addresses.length === 0) {
-    await env.TEMPMAIL_KV.delete(`userlist:${chatId}`);
+    await getStore(env).delete(`userlist:${chatId}`);
   } else {
-    await env.TEMPMAIL_KV.put(`userlist:${chatId}`, JSON.stringify(addresses));
+    await getStore(env).put(`userlist:${chatId}`, JSON.stringify(addresses));
   }
 }
 
@@ -2381,20 +2496,20 @@ async function createNewAddress(env, chatId, customAlias, ttlSeconds, domain) {
 
   if (customAlias) {
     const candidate = `${customAlias}@${chosenDomain}`;
-    const exists = await env.TEMPMAIL_KV.get(`addr:${candidate}`);
+    const exists = await getStore(env).get(`addr:${candidate}`);
     if (exists) return { error: 'taken' };
     address = candidate;
   } else {
     for (let attempt = 0; attempt < 6 && !address; attempt++) {
       const candidate = `${generateHumanLocalPart()}@${chosenDomain}`;
-      const exists = await env.TEMPMAIL_KV.get(`addr:${candidate}`);
+      const exists = await getStore(env).get(`addr:${candidate}`);
       if (!exists) address = candidate;
     }
     if (!address) address = `${generateHumanLocalPart(true)}@${chosenDomain}`;
   }
 
   const createdAt = Date.now();
-  await env.TEMPMAIL_KV.put(`addr:${address}`, JSON.stringify({ chatId, createdAt, ttlSeconds: ttl }), {
+  await getStore(env).put(`addr:${address}`, JSON.stringify({ chatId, createdAt, ttlSeconds: ttl }), {
     expirationTtl: ttl,
   });
 
@@ -2405,7 +2520,7 @@ async function createNewAddress(env, chatId, customAlias, ttlSeconds, domain) {
 }
 
 async function extendAddress(env, chatId, address) {
-  const raw = await env.TEMPMAIL_KV.get(`addr:${address}`);
+  const raw = await getStore(env).get(`addr:${address}`);
   if (!raw) return false;
   let data;
   try {
@@ -2417,12 +2532,12 @@ async function extendAddress(env, chatId, address) {
 
   const ttl = data.ttlSeconds || ADDRESS_TTL_SECONDS;
   data.createdAt = Date.now();
-  await env.TEMPMAIL_KV.put(`addr:${address}`, JSON.stringify(data), { expirationTtl: ttl });
+  await getStore(env).put(`addr:${address}`, JSON.stringify(data), { expirationTtl: ttl });
   return true;
 }
 
 async function deleteAddress(env, chatId, address) {
-  const raw = await env.TEMPMAIL_KV.get(`addr:${address}`);
+  const raw = await getStore(env).get(`addr:${address}`);
   if (!raw) return false;
   let data;
   try {
@@ -2432,22 +2547,22 @@ async function deleteAddress(env, chatId, address) {
   }
   if (!data || String(data.chatId) !== String(chatId)) return false;
 
-  await env.TEMPMAIL_KV.delete(`addr:${address}`);
+  await getStore(env).delete(`addr:${address}`);
   await getUserAddresses(env, chatId);
   return true;
 }
 
 async function deleteAllAddresses(env, chatId) {
   const current = await getUserAddresses(env, chatId);
-  await Promise.all(current.map((a) => env.TEMPMAIL_KV.delete(`addr:${a.address}`)));
-  await env.TEMPMAIL_KV.delete(`userlist:${chatId}`);
+  await Promise.all(current.map((a) => getStore(env).delete(`addr:${a.address}`)));
+  await getStore(env).delete(`userlist:${chatId}`);
 }
 
 async function pushInboxEntry(env, chatId, entry) {
   if (!entry.id) {
     entry.id = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   }
-  const raw = await env.TEMPMAIL_KV.get(`inbox:${chatId}`);
+  const raw = await getStore(env).get(`inbox:${chatId}`);
   let list = [];
   try {
     list = raw ? JSON.parse(raw) : [];
@@ -2456,12 +2571,12 @@ async function pushInboxEntry(env, chatId, entry) {
   }
   list.unshift(entry);
   if (list.length > MAX_INBOX_HISTORY) list = list.slice(0, MAX_INBOX_HISTORY);
-  await env.TEMPMAIL_KV.put(`inbox:${chatId}`, JSON.stringify(list), { expirationTtl: INBOX_TTL_SECONDS });
+  await getStore(env).put(`inbox:${chatId}`, JSON.stringify(list), { expirationTtl: INBOX_TTL_SECONDS });
 }
 
 async function getInbox(env, chatId) {
   if (!chatId) return [];
-  const raw = await env.TEMPMAIL_KV.get(`inbox:${chatId}`);
+  const raw = await getStore(env).get(`inbox:${chatId}`);
   if (!raw) return [];
   try {
     const list = JSON.parse(raw);
@@ -2722,7 +2837,7 @@ const DONATION_CAPTION =
 
 async function sendDonationImage(env, chatId) {
   try {
-    const bytes = await env.TEMPMAIL_KV.get('assets:qris', { type: 'arrayBuffer' });
+    const bytes = await getStore(env).get('assets:qris', { type: 'arrayBuffer' });
     if (bytes) {
       const form = new FormData();
       form.append('chat_id', String(chatId));
@@ -3471,7 +3586,7 @@ function hashApiKey(key) {
 }
 
 async function getApiKeyRecord(env, key) {
-  const raw = await env.TEMPMAIL_KV.get(`apikey:${hashApiKey(key)}`);
+  const raw = await getStore(env).get(`apikey:${hashApiKey(key)}`);
   if (!raw) return null;
   try {
     return JSON.parse(raw);
@@ -3598,7 +3713,7 @@ async function handlePublicApiRequest(request, env, url) {
       const address = url.searchParams.get('address');
       const clearAll = url.searchParams.get('clearAll') === 'true';
       if (clearAll) {
-        await env.TEMPMAIL_KV.delete(`inbox:${chatId}`);
+        await getStore(env).delete(`inbox:${chatId}`);
         return jsonResponse({ ok: true, inbox: [] });
       }
       const current = await getInbox(env, chatId);
@@ -3610,7 +3725,7 @@ async function handlePublicApiRequest(request, env, url) {
       } else {
         return jsonResponse({ ok: false, error: 'Parameter id, address, atau clearAll=true diperlukan.' }, 400);
       }
-      await env.TEMPMAIL_KV.put(`inbox:${chatId}`, JSON.stringify(updated), { expirationTtl: INBOX_TTL_SECONDS });
+      await getStore(env).put(`inbox:${chatId}`, JSON.stringify(updated), { expirationTtl: INBOX_TTL_SECONDS });
       return jsonResponse({ ok: true, deleted: current.length - updated.length, inbox: updated });
     }
 
@@ -3645,11 +3760,11 @@ async function handleApiKeyCommand(env, chatId, arg) {
   if (action === 'create') {
     const key = generateApiKey();
     const record = { chatId: String(chatId), name, createdAt: Date.now() };
-    await env.TEMPMAIL_KV.put(`apikey:${hashApiKey(key)}`, JSON.stringify(record));
-    const listRaw = await env.TEMPMAIL_KV.get(`apikeylist:${chatId}`);
+    await getStore(env).put(`apikey:${hashApiKey(key)}`, JSON.stringify(record));
+    const listRaw = await getStore(env).get(`apikeylist:${chatId}`);
     const list = listRaw ? JSON.parse(listRaw) : [];
     list.push({ hash: hashApiKey(key), name, createdAt: record.createdAt });
-    await env.TEMPMAIL_KV.put(`apikeylist:${chatId}`, JSON.stringify(list));
+    await getStore(env).put(`apikeylist:${chatId}`, JSON.stringify(list));
     const baseUrl = ((await getWorkerUrl(env)) || 'https://worker-anda.workers.dev').replace(/\/+$/, '');
     await sendHtmlMessage(env, chatId,
       `🔑 <b>API Key Berhasil Dibuat!</b>\n\n` +
@@ -3663,21 +3778,21 @@ async function handleApiKeyCommand(env, chatId, arg) {
   }
 
   if (action === 'revoke') {
-    const listRaw = await env.TEMPMAIL_KV.get(`apikeylist:${chatId}`);
+    const listRaw = await getStore(env).get(`apikeylist:${chatId}`);
     const list = listRaw ? JSON.parse(listRaw) : [];
     const target = list.find((k) => k.name === name);
     if (!target) {
       await sendHtmlMessage(env, chatId, `❌ API Key dengan nama <code>${escapeHtml(name)}</code> tidak ditemukan.`);
       return;
     }
-    await env.TEMPMAIL_KV.delete(`apikey:${target.hash}`);
-    await env.TEMPMAIL_KV.put(`apikeylist:${chatId}`, JSON.stringify(list.filter((k) => k.name !== name)));
+    await getStore(env).delete(`apikey:${target.hash}`);
+    await getStore(env).put(`apikeylist:${chatId}`, JSON.stringify(list.filter((k) => k.name !== name)));
     await sendHtmlMessage(env, chatId, `🗑️ API Key <code>${escapeHtml(name)}</code> telah dicabut.`);
     return;
   }
 
   if (action === 'list') {
-    const listRaw = await env.TEMPMAIL_KV.get(`apikeylist:${chatId}`);
+    const listRaw = await getStore(env).get(`apikeylist:${chatId}`);
     const list = listRaw ? JSON.parse(listRaw) : [];
     if (list.length === 0) {
       await sendHtmlMessage(env, chatId, 'Belum ada API Key. Buat dengan <code>/apikey create &lt;nama&gt;</code>');
@@ -3716,7 +3831,7 @@ async function handleApiRequest(request, env, ctx, url) {
   // 1. QRIS public asset endpoint
   if (path === '/qris' && request.method === 'GET') {
     try {
-      const bytes = await env.TEMPMAIL_KV.get('assets:qris', { type: 'arrayBuffer' });
+      const bytes = await getStore(env).get('assets:qris', { type: 'arrayBuffer' });
       if (!bytes) {
         return jsonResponse({ ok: false, error: 'QRIS belum dikonfigurasi oleh admin' }, 404);
       }
@@ -3798,7 +3913,7 @@ async function handleApiRequest(request, env, ctx, url) {
         getUserAddresses(env, chatId),
         getDomainList(env),
         getInbox(env, chatId),
-        env.TEMPMAIL_KV.get('assets:qris', { type: 'arrayBuffer' }),
+        getStore(env).get('assets:qris', { type: 'arrayBuffer' }),
       ]);
 
       let stats = null;
@@ -3960,7 +4075,7 @@ async function handleApiRequest(request, env, ctx, url) {
       }
 
       if (body.clearAll) {
-        await env.TEMPMAIL_KV.delete(`inbox:${chatId}`);
+        await getStore(env).delete(`inbox:${chatId}`);
         return jsonResponse({ ok: true, inbox: [] });
       }
 
@@ -3969,7 +4084,7 @@ async function handleApiRequest(request, env, ctx, url) {
         const updated = currentInbox.filter(
           (item) => item.id !== body.id && (!item.receivedAt || String(item.receivedAt) !== String(body.id))
         );
-        await env.TEMPMAIL_KV.put(`inbox:${chatId}`, JSON.stringify(updated), {
+        await getStore(env).put(`inbox:${chatId}`, JSON.stringify(updated), {
           expirationTtl: INBOX_TTL_SECONDS,
         });
         return jsonResponse({ ok: true, inbox: updated });
@@ -3996,7 +4111,7 @@ async function handleApiRequest(request, env, ctx, url) {
       if (path === '/admin/domains' && request.method === 'GET') {
         const [allDomains, extraRaw] = await Promise.all([
           getDomainList(env),
-          env.TEMPMAIL_KV.get('config:extraDomains'),
+          getStore(env).get('config:extraDomains'),
         ]);
         let extraDomains = [];
         try {
@@ -4051,12 +4166,12 @@ async function handleSetupRequest(request, env, ctx, url) {
   const isJson = url.searchParams.get('format') === 'json' || request.headers.get('Accept')?.includes('application/json');
   const workerUrl = (env.WORKER_URL || url.origin).replace(/\/+$/, '');
 
-  // 1. Simpan workerUrl ke KV jika ada binding
-  if (env.TEMPMAIL_KV) {
+  // 1. Simpan workerUrl ke D1/KV jika ada binding
+  if (env.TEMPMAIL_DB || env.TEMPMAIL_KV) {
     try {
-      await env.TEMPMAIL_KV.put('config:workerUrl', workerUrl);
+      await getStore(env).put('config:workerUrl', workerUrl);
     } catch (e) {
-      console.warn('Gagal menyimpan config:workerUrl ke KV:', e);
+      console.warn('Gagal menyimpan config:workerUrl ke storage:', e);
     }
   }
 

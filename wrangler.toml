@@ -2,9 +2,15 @@ name = "tempmail-bot"
 main = "tempmail-bot.js"
 compatibility_date = "2024-09-01"
 
-[[kv_namespaces]]
-binding = "TEMPMAIL_KV"
-id = ""
+[[d1_databases]]
+binding = "TEMPMAIL_DB"
+database_name = "tempmail-db"
+database_id = ""
+
+# Opsional (fallback jika belum migrasi ke D1)
+# [[kv_namespaces]]
+# binding = "TEMPMAIL_KV"
+# id = ""
 
 [vars]
 TEMPMAIL_DOMAIN = ""
